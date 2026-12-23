@@ -324,8 +324,19 @@ celery -A backend.celery_app.celery_app worker --loglevel=info --queues=ingestio
 
 **Terminal 3 — Streamlit frontend**
 
-```bash
+The frontend defaults to the Docker Compose API port `8001`. When running the API locally on port `8000`, set `API_BASE` before starting Streamlit.
+
+Windows PowerShell:
+
+```powershell
+$env:API_BASE = "http://localhost:8000"
 streamlit run frontend/app.py --server.port 8501
+```
+
+macOS / Linux:
+
+```bash
+API_BASE=http://localhost:8000 streamlit run frontend/app.py --server.port 8501
 ```
 
 Open http://localhost:8501 for the UI and http://localhost:8000/docs for the API documentation.
