@@ -84,6 +84,7 @@ def get_embeddings():
 def get_qdrant_client() -> QdrantClient:
     client_kwargs = {
         "url": settings.qdrant_url,
+        "api_key": settings.qdrant_api_key,
         "timeout": 30,
     }
     if "prefer_gzip" in inspect.signature(QdrantClient.__init__).parameters:
