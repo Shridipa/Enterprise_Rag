@@ -44,6 +44,7 @@ class SemanticCache:
     def __init__(self) -> None:
         self._client = QdrantClient(
             url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key,
             timeout=30,
         )
         self._embeddings = get_embeddings()
