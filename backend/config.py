@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 
     # Qdrant vector store
     qdrant_url: str = Field(default="http://localhost:6333", description="Qdrant REST URL")
+    qdrant_api_key: str | None = Field(default=None, description="Qdrant API key; optional for local unauthenticated instances")
     
     @field_validator("qdrant_url")
     @classmethod
