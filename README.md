@@ -170,6 +170,7 @@ Enterprise_Rag/
 ├── Procfile                          # Process commands for compatible hosts
 ├── render.yaml                       # Render service definitions
 ├── pytest.ini                        # Pytest configuration
+├── ruff.toml                         # Focused Ruff lint rules
 └── requirements.txt                  # Python dependencies
 ```
 
