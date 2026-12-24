@@ -1,31 +1,28 @@
 """
-tasks/ingest.py — Celery task: PDF → chunks → embeddings → Qdrant.
+tasks/ingest.py — Celery task: shared PDF object → chunks → embeddings → Qdrant.
 
-The task is bound (bind=True) so it can update its own state, which lets
-the FastAPI /task/{id} endpoint stream live progress to the frontend.
-
-Features:
-  - Idempotent ingestion (deduplication by file hash)
-  - OCR support for scanned PDFs
-  - File validation
-  - Retry with jitter
+The API and worker run on separate machines. The API stores the upload in
+S3-compatible object storage and sends only the object key through Redis.
+The worker downloads the object locally, processes it, and removes it after
+success. Failed tasks retain the remote object for Celery retries.
 """
 from __future__ import annotations
 
 import logging
 import os
 import random
+import tempfile
 
 import fitz  # PyMuPDF
 
 from ..celery_app import celery_app
 from ..config import settings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from ..rag.vectorstore import get_vectorstore, get_qdrant_client
+from ..services.object_storage import download_pdf, delete_pdf
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 logger = logging.getLogger(__name__)
 
-# Try to import OCR support
 try:
     import pytesseract
     from PIL import Image
@@ -36,40 +33,34 @@ except ImportError:
 
 
 def _extract_text_with_ocr(page) -> str:
-    """Extract text from a page using OCR as fallback."""
     if not OCR_AVAILABLE:
         return ""
-    
     try:
         pix = page.get_pixmap()
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         return pytesseract.image_to_string(img)
-    except Exception as e:
-        logger.warning("OCR extraction failed: %s", e)
+    except Exception as exc:
+        logger.warning("OCR extraction failed: %s", exc)
         return ""
 
 
 def _extract_text_from_pdf(file_path: str) -> tuple[str, int]:
-    """Extract text from PDF, with OCR fallback for scanned pages."""
     doc = fitz.open(file_path)
-    pages_text: list[str] = []
-    
-    for page in doc:
-        text = page.get_text()
-        # If no text extracted, try OCR
-        if not text.strip() and OCR_AVAILABLE:
-            text = _extract_text_with_ocr(page)
-        pages_text.append(text)
-    
-    doc.close()
-    return "\n\n".join(pages_text), len(pages_text)
+    try:
+        pages_text: list[str] = []
+        for page in doc:
+            text = page.get_text()
+            if not text.strip() and OCR_AVAILABLE:
+                text = _extract_text_with_ocr(page)
+            pages_text.append(text)
+        return "\n\n".join(pages_text), len(pages_text)
+    finally:
+        doc.close()
 
 
 def _check_duplicate(file_hash: str) -> bool:
-    """Check if a document with this hash already exists."""
     try:
         client = get_qdrant_client()
-        # Search for existing document by hash
         results = client.scroll(
             collection_name=settings.qdrant_collection,
             scroll_filter={"must": [{"key": "file_hash", "match": {"value": file_hash}}]},
@@ -84,25 +75,27 @@ def _check_duplicate(file_hash: str) -> bool:
     bind=True,
     max_retries=3,
     name="tasks.ingest.ingest_document",
-    time_limit=600,  # Hard limit: 10 minutes max
-    soft_time_limit=540,  # Soft limit: 9 minutes
+    time_limit=600,
+    soft_time_limit=540,
     acks_late=True,
 )
-def ingest_document(self, file_path: str, doc_id: str, file_hash: str) -> dict:
+def ingest_document(self, object_key: str, doc_id: str, file_hash: str, filename: str) -> dict:
     """
-    Celery task that processes a PDF end-to-end:
-      PARSING  → extract raw text with PyMuPDF (with OCR fallback)
-      CHUNKING → split into overlapping chunks
-      EMBEDDING → embed each chunk via OpenAI
-      UPSERTING → write to Qdrant
-    Returns a dict with status and chunk count on success.
+    Download the shared object to a worker-local temporary file, then parse,
+    chunk, embed, and upsert it. Remote storage is cleaned only on success so
+    Celery retries can re-download the original PDF after transient failures.
     """
+    file_path = None
+    completed = False
     try:
-        # ── Step 1: Check for duplicate ───────────────────────────────────────────
         self.update_state(state="PARSING", meta={"doc_id": doc_id, "step": 1, "total_steps": 4})
-        
+        fd, file_path = tempfile.mkstemp(prefix=f"{doc_id}_", suffix=".pdf")
+        os.close(fd)
+        download_pdf(object_key, file_path)
+
         if _check_duplicate(file_hash):
             logger.info("[%s] Duplicate file detected, skipping ingestion", doc_id)
+            completed = True
             return {
                 "status": "SUCCESS",
                 "doc_id": doc_id,
@@ -111,19 +104,12 @@ def ingest_document(self, file_path: str, doc_id: str, file_hash: str) -> dict:
                 "message": "Duplicate file - skipped",
             }
 
-        # ── Step 2: Parse PDF ─────────────────────────────────────────────────
-        logger.info("[%s] Opening PDF: %s", doc_id, file_path)
-
+        logger.info("[%s] Downloaded PDF %s to worker-local storage", doc_id, filename)
         full_text, num_pages = _extract_text_from_pdf(file_path)
-        
         if not full_text.strip():
             raise ValueError("PDF contained no extractable text. It may be a scanned image PDF without OCR support.")
 
-        logger.info("[%s] Extracted %d chars from %d pages", doc_id, len(full_text), num_pages)
-
-        # ── Step 3: Chunk ─────────────────────────────────────────────────────
         self.update_state(state="CHUNKING", meta={"doc_id": doc_id, "step": 2, "total_steps": 4})
-
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
@@ -132,32 +118,20 @@ def ingest_document(self, file_path: str, doc_id: str, file_hash: str) -> dict:
         )
         chunks = splitter.create_documents(
             [full_text],
-            metadatas=[{"doc_id": doc_id, "source": os.path.basename(file_path), "file_hash": file_hash}],
+            metadatas=[{"doc_id": doc_id, "source": filename, "file_hash": file_hash}],
         )
         logger.info("[%s] Created %d chunks", doc_id, len(chunks))
 
-        # ── Step 4: Embed + Upsert ────────────────────────────────────────────
         self.update_state(
             state="EMBEDDING",
             meta={"doc_id": doc_id, "step": 3, "total_steps": 4, "chunks": len(chunks)},
         )
+        vs = get_vectorstore()
+        vs.add_documents(chunks)
 
-        try:
-            vs = get_vectorstore()
-            # add_documents handles batching internally
-            vs.add_documents(chunks)
-        except Exception as e:
-            logger.error("[%s] Failed to embed/upsert: %s", doc_id, e, exc_info=True)
-            self.update_state(state="FAILURE", meta={"error": f"Embedding/Upsert failed: {e}"})
-            raise
-
-        # ── Step 5: Cleanup ───────────────────────────────────────────────────
         self.update_state(state="CLEANUP", meta={"doc_id": doc_id, "step": 4, "total_steps": 4})
-        try:
-            os.remove(file_path)
-        except OSError:
-            pass
-
+        delete_pdf(object_key)
+        completed = True
         result = {
             "status": "SUCCESS",
             "doc_id": doc_id,
@@ -170,6 +144,11 @@ def ingest_document(self, file_path: str, doc_id: str, file_hash: str) -> dict:
     except Exception as exc:
         logger.error("[%s] Ingestion failed: %s", doc_id, exc, exc_info=True)
         self.update_state(state="FAILURE", meta={"error": str(exc)})
-        # Exponential back-off with jitter
         countdown = (2 ** self.request.retries) + random.randint(0, 10)
         raise self.retry(exc=exc, countdown=countdown)
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                logger.warning("[%s] Could not remove temporary file %s", doc_id, file_path)
