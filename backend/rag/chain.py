@@ -6,6 +6,7 @@ from functools import lru_cache
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
 from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 
@@ -46,7 +47,6 @@ def _build_chat_model():
         model=settings.ollama_model,
         base_url=settings.ollama_base_url,
         temperature=0,
-        timeout=120,
     )
 
 
@@ -66,4 +66,5 @@ def build_rag_chain():
         {"context": retriever | format_docs, "question": RunnablePassthrough()}
         | PROMPT
         | llm
+        | StrOutputParser()
     )
