@@ -1,85 +1,36 @@
 """
-rag/vectorstore.py — Qdrant vector store wrapper.
-Handles collection creation and provides a shared vectorstore instance.
+Qdrant vector store using a real local embedding model.
+FastEmbed runs on CPU and does not call a paid embeddings API.
 """
 from functools import lru_cache
-import hashlib
 import inspect
 import logging
-import os
 
-from dotenv import load_dotenv
-from langchain_core.embeddings import Embeddings
-from langchain_openai import OpenAIEmbeddings
+from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams, HnswConfigDiff
-import numpy as np
 
 from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-# ── Embedding model ───────────────────────────────────────────────────────────
-EMBEDDING_DIM = 1536  # text-embedding-3-small has 1536 dims
+# BAAI/bge-small-en-v1.5 produces 384-dimensional semantic embeddings.
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+EMBEDDING_DIM = 384
 
 
-class LocalFallbackEmbeddings(Embeddings):
-    """Deterministic embedding fallback used when OpenAI is unavailable."""
-
-    def __init__(self, dim: int = EMBEDDING_DIM):
-        self.dim = dim
-
-    @property
-    def embedding_dim(self) -> int:
-        return self.dim
-
-    def _embed_text(self, text: str) -> list[float]:
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        ints = np.frombuffer(digest, dtype=np.uint8).astype(np.float32)
-        if len(ints) < self.dim:
-            ints = np.pad(ints, (0, self.dim - len(ints)))
-        else:
-            ints = ints[: self.dim]
-        return (ints / 255.0).tolist()
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [self._embed_text(text) for text in texts]
-
-    def embed_query(self, text: str) -> list[float]:
-        return self._embed_text(text)
+@lru_cache(maxsize=1)
+def get_embeddings() -> FastEmbedEmbeddings:
+    """Load one reusable local embedding model (no OpenAI/Groq embedding calls)."""
+    logger.info("Loading local embedding model: %s", EMBEDDING_MODEL)
+    return FastEmbedEmbeddings(
+        model_name=EMBEDDING_MODEL,
+        max_length=512,
+        threads=2,
+    )
 
 
-def get_embeddings():
-    """Create embeddings using OpenAI when available, otherwise a deterministic local fallback."""
-    try:
-        load_dotenv(override=True)
-    except TypeError:
-        try:
-            load_dotenv()
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-    api_key = os.getenv("OPENAI_API_KEY") or settings.openai_api_key
-    if not api_key or api_key in {"sk-placeholder", "sk-test-key"}:
-        logger.warning("Using local embedding fallback because OpenAI API key is not configured for live calls.")
-        return LocalFallbackEmbeddings()
-
-    try:
-        return OpenAIEmbeddings(
-            model="text-embedding-3-small",
-            openai_api_key=api_key,
-            max_retries=3,
-            request_timeout=60,
-        )
-    except Exception as exc:
-        logger.warning("Falling back to local embeddings because OpenAI initialization failed: %s", exc)
-        return LocalFallbackEmbeddings()
-
-
-# ── Qdrant client (singleton via lru_cache) ───────────────────────────────────
 @lru_cache(maxsize=1)
 def get_qdrant_client() -> QdrantClient:
     client_kwargs = {
@@ -93,25 +44,24 @@ def get_qdrant_client() -> QdrantClient:
 
 
 def init_collection() -> None:
-    """Create the Qdrant collection if it does not already exist."""
+    """Create the versioned collection if it does not already exist."""
     client = get_qdrant_client()
-    existing = {c.name for c in client.get_collections().collections}
+    existing = {collection.name for collection in client.get_collections().collections}
     if settings.qdrant_collection not in existing:
         client.create_collection(
             collection_name=settings.qdrant_collection,
-            vectors_config=VectorParams(
-                size=EMBEDDING_DIM,
-                distance=Distance.COSINE,
-            ),
-            hnsw_config=HnswConfigDiff(
-                m=16,  # Number of connections per layer
-                ef_construct=100,  # Construction quality
-            ),
+            vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
+            hnsw_config=HnswConfigDiff(m=16, ef_construct=100),
+        )
+        logger.info(
+            "Created Qdrant collection %s with %d-dimensional vectors",
+            settings.qdrant_collection,
+            EMBEDDING_DIM,
         )
 
 
 def get_vectorstore() -> QdrantVectorStore:
-    """Return a LangChain-compatible Qdrant vector store, creating the collection if needed."""
+    """Return a LangChain Qdrant store using local BGE embeddings."""
     init_collection()
     return QdrantVectorStore(
         client=get_qdrant_client(),
@@ -121,10 +71,9 @@ def get_vectorstore() -> QdrantVectorStore:
 
 
 def collection_info() -> dict:
-    """Return basic stats about the Qdrant collection (for the /health endpoint)."""
+    """Return basic stats about the configured Qdrant collection."""
     try:
-        client = get_qdrant_client()
-        info = client.get_collection(settings.qdrant_collection)
+        info = get_qdrant_client().get_collection(settings.qdrant_collection)
         return {
             "status": str(info.status),
             "vectors_count": getattr(info, "vectors_count", None),
