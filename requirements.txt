@@ -18,7 +18,9 @@ langchain-community>=0.1.0
 langchain-text-splitters>=0.0.1
 
 # Local CPU semantic embeddings (no paid embedding API)
-fastembed>=0.7.0
+# Pin below 0.10 because langchain-community's current version check
+# compares version strings and incorrectly rejects FastEmbed 0.10.0.
+fastembed==0.9.0
 
 # Vector DB
 qdrant-client>=1.6.0
