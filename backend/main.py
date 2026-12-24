@@ -20,8 +20,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from celery.result import AsyncResult
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -29,13 +28,12 @@ import redis
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 
-from .celery_app import celery_app
 from .config import settings
 from .rag.cache import semantic_cache
 from .rag.chain import build_rag_chain
 from .rag.vectorstore import collection_info
 from .services.repository_service import get_repository, ingest_repository
-from .services.object_storage import upload_pdf, delete_pdf
+from .services.local_ingestion import get_state, process_pdf_upload
 
 # Configure structured logging
 logging.basicConfig(
@@ -133,22 +131,18 @@ class RepositoryIngestResponse(BaseModel):
 
 
 # ── Endpoint 1: Ingest ────────────────────────────────────────────────────────
-@app.post(f"{API_PREFIX}/ingest", summary="Upload a PDF and queue async ingestion")
+@app.post(f"{API_PREFIX}/ingest", summary="Upload a PDF and process it in the background")
 @limiter.limit(f"{settings.rate_limit_requests}/minute")
 async def ingest(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     api_key: str = Depends(verify_api_key),
 ) -> dict[str, Any]:
-    """
-    Save the uploaded PDF to a temp file, dispatch a Celery task, and
-    return immediately with a task_id. The caller polls /task/{task_id}.
-    """
-    # Validate file extension
+    """Validate a PDF and schedule same-instance background processing."""
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
-    # Validate file size (read in chunks to avoid memory issues)
     content = await file.read()
     max_size = settings.max_file_size_mb * 1024 * 1024
     if len(content) > max_size:
@@ -156,41 +150,28 @@ async def ingest(
             status_code=413,
             detail=f"File too large. Maximum size is {settings.max_file_size_mb}MB",
         )
-
-    # Validate PDF magic bytes
     if not content.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Invalid PDF file content")
 
     doc_id = str(uuid.uuid4())
+    task_id = str(uuid.uuid4())
     file_hash = hashlib.sha256(content).hexdigest()
-
-    if not settings.object_storage_configured:
-        raise HTTPException(
-            status_code=503,
-            detail="PDF ingestion storage is not configured. Set the OBJECT_STORAGE_* environment variables.",
-        )
-
     safe_filename = os.path.basename(file.filename).replace("/", "_").replace("\\", "_")
-    object_key = f"documents/{doc_id}/{safe_filename}"
+
     try:
-        upload_pdf(content, object_key)
-        # Queue only the object key: the worker downloads the PDF to its own filesystem.
-        task = celery_app.send_task(
-            "tasks.ingest.ingest_document",
-            args=[object_key, doc_id, file_hash, safe_filename],
-        )
+        # Redis stores task metadata only. PDF bytes remain in this API process.
+        from .services.local_ingestion import _set_state
+        _set_state(task_id, "PENDING", {"doc_id": doc_id, "filename": safe_filename})
     except Exception as exc:
-        try:
-            delete_pdf(object_key)
-        except Exception:
-            logger.exception("Could not clean up uploaded object %s", object_key)
-        logger.exception("Could not queue ingestion task for %s", doc_id)
-        raise HTTPException(status_code=503, detail="Could not store or queue the PDF. Please retry.") from exc
+        logger.exception("Could not initialize ingestion task state")
+        raise HTTPException(status_code=503, detail="Task status storage is unavailable. Please retry.") from exc
 
-    logger.info("Ingestion task queued: doc_id=%s task_id=%s object_key=%s", doc_id, task.id, object_key)
-
+    background_tasks.add_task(
+        process_pdf_upload, task_id, doc_id, content, file_hash, safe_filename
+    )
+    logger.info("In-process PDF ingestion scheduled: doc_id=%s task_id=%s", doc_id, task_id)
     return {
-        "task_id": task.id,
+        "task_id": task_id,
         "doc_id": doc_id,
         "filename": safe_filename,
         "status": "queued",
@@ -198,45 +179,21 @@ async def ingest(
 
 
 # ── Endpoint 2: Task status ───────────────────────────────────────────────────
-@app.get(f"{API_PREFIX}/task/{{task_id}}", summary="Poll Celery task progress")
+@app.get(f"{API_PREFIX}/task/{{task_id}}", summary="Poll PDF ingestion progress")
 @limiter.limit(f"{settings.rate_limit_requests}/minute")
 async def get_task_status(
     request: Request,
     task_id: str,
     api_key: str = Depends(verify_api_key),
 ) -> dict[str, Any]:
-    result = AsyncResult(task_id, app=celery_app)
-
-    def _sanitize(obj):
-        """Recursively turn non-JSON-serializable objects into safe representations."""
-        if obj is None or isinstance(obj, (str, int, float, bool)):
-            return obj
-        if isinstance(obj, BaseException):
-            return {"error": str(obj), "type": type(obj).__name__}
-        if isinstance(obj, dict):
-            return {k: _sanitize(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [_sanitize(v) for v in obj]
-        try:
-            return str(obj)
-        except Exception:
-            return repr(obj)
-
     try:
-        raw_info = result.result if result.ready() else result.info
+        task = get_state(task_id)
     except Exception as exc:
-        logger.warning("Celery task metadata error for %s: %s", task_id, exc)
-        raw_info = {"error": str(exc), "type": type(exc).__name__}
-
-    safe_info = _sanitize(raw_info)
-
-    try:
-        state = result.state
-    except Exception as exc:
-        logger.warning("Celery task state error for %s: %s", task_id, exc)
-        state = "FAILURE"
-
-    return {"task_id": task_id, "status": state, "info": safe_info}
+        logger.exception("Could not read task state for %s", task_id)
+        raise HTTPException(status_code=503, detail="Task status storage is unavailable.") from exc
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found or its status has expired.")
+    return task
 
 
 # ── Endpoint 3: Query ─────────────────────────────────────────────────────────
