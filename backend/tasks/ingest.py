@@ -86,7 +86,6 @@ def ingest_document(self, object_key: str, doc_id: str, file_hash: str, filename
     Celery retries can re-download the original PDF after transient failures.
     """
     file_path = None
-    completed = False
     try:
         self.update_state(state="PARSING", meta={"doc_id": doc_id, "step": 1, "total_steps": 4})
         fd, file_path = tempfile.mkstemp(prefix=f"{doc_id}_", suffix=".pdf")
@@ -95,7 +94,10 @@ def ingest_document(self, object_key: str, doc_id: str, file_hash: str, filename
 
         if _check_duplicate(file_hash):
             logger.info("[%s] Duplicate file detected, skipping ingestion", doc_id)
-            completed = True
+            try:
+                delete_pdf(object_key)
+            except Exception:
+                logger.warning("[%s] Duplicate PDF could not be removed from object storage", doc_id, exc_info=True)
             return {
                 "status": "SUCCESS",
                 "doc_id": doc_id,
@@ -130,8 +132,12 @@ def ingest_document(self, object_key: str, doc_id: str, file_hash: str, filename
         vs.add_documents(chunks)
 
         self.update_state(state="CLEANUP", meta={"doc_id": doc_id, "step": 4, "total_steps": 4})
-        delete_pdf(object_key)
-        completed = True
+        try:
+            delete_pdf(object_key)
+        except Exception:
+            # Ingestion is already committed to Qdrant; do not retry and duplicate it
+            # solely because remote cleanup failed.
+            logger.warning("[%s] Ingested PDF could not be removed from object storage", doc_id, exc_info=True)
         result = {
             "status": "SUCCESS",
             "doc_id": doc_id,
