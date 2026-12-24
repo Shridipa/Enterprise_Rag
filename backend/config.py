@@ -56,6 +56,18 @@ class Settings(BaseSettings):
 
     qdrant_collection: str = Field(default="enterprise_docs", description="Collection name")
 
+    # Shared object storage (Cloudflare R2 / S3-compatible)
+    object_storage_endpoint_url: str | None = Field(default=None, description="S3-compatible object storage endpoint")
+    object_storage_bucket: str | None = Field(default=None, description="Object storage bucket name")
+    object_storage_access_key_id: str | None = Field(default=None, description="Object storage access key")
+    object_storage_secret_access_key: str | None = Field(default=None, description="Object storage secret key")
+    object_storage_region: str = Field(default="auto", description="S3-compatible storage region")
+
+    @property
+    def object_storage_configured(self) -> bool:
+        return all((self.object_storage_endpoint_url, self.object_storage_bucket,
+                    self.object_storage_access_key_id, self.object_storage_secret_access_key))
+
     # RAG tuning
     similarity_threshold: float = Field(default=0.90, ge=0.0, le=1.0, description="Cache hit threshold")
     chunk_size: int = Field(default=512, gt=0, le=8192, description="Characters per chunk")
