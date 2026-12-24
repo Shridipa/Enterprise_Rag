@@ -222,7 +222,7 @@ async def query(
 
     # 2️⃣ Cache miss → run full RAG chain
     try:
-        response = build_rag_chain().invoke({"query": req.question})
+        response = build_rag_chain().invoke(req.question)
     except Exception as exc:
         logger.error("RAG chain error: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"RAG chain error: {exc}")
