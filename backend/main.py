@@ -31,7 +31,7 @@ from slowapi.util import get_remote_address
 from .config import settings
 from .rag.cache import semantic_cache
 from .rag.chain import build_rag_chain
-from .rag.vectorstore import collection_info
+from .rag.vectorstore import collection_info, init_collection
 from .services.repository_service import get_repository, ingest_repository
 from .services.local_ingestion import get_state, process_pdf_upload
 
@@ -90,7 +90,15 @@ def verify_api_key(request: Request) -> str:
 async def lifespan(app: FastAPI):
     """Handle startup and shutdown events."""
     logger.info("Starting Enterprise RAG API...")
-    # Initialize RAG chain on startup
+    # Create the new 384-dimensional collection independently of the LLM key.
+    try:
+        init_collection()
+        logger.info("Qdrant document collection initialized")
+    except Exception as e:
+        logger.warning("Qdrant collection initialization deferred: %s", e)
+
+    # Initialize the selected chat provider. A missing Groq key should not
+    # prevent health checks or document ingestion from starting.
     try:
         build_rag_chain()
         logger.info("RAG chain initialized")
@@ -222,7 +230,7 @@ async def query(
 
     # 2️⃣ Cache miss → run full RAG chain
     try:
-        response = build_rag_chain().invoke({"query": req.question})
+        response = build_rag_chain().invoke(req.question)
     except Exception as exc:
         logger.error("RAG chain error: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"RAG chain error: {exc}")

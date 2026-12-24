@@ -16,7 +16,6 @@ def client():
 def mock_api_key(monkeypatch):
     """Set a test API key."""
     monkeypatch.setenv("API_KEY", "test-api-key-12345")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-1234567890")
 
 
 class TestHealthEndpoint:

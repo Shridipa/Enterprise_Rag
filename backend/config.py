@@ -1,7 +1,5 @@
 """
-config.py — All application settings loaded from environment variables.
-Centralises configuration so every module imports from one place.
-Validates all settings on startup.
+Centralised application settings loaded from environment variables.
 """
 from functools import lru_cache
 import os
@@ -21,70 +19,63 @@ class Settings(BaseSettings):
     # API authentication
     api_key: str = Field(default="test-api-key-12345", description="Application API key")
 
-    # OpenAI
-    openai_api_key: str = Field(default="sk-test-key-1234567890", description="OpenAI API key")
-    
-    @field_validator("openai_api_key")
-    @classmethod
-    def validate_openai_key(cls, v: str) -> str:
-        if not v or v == "sk-placeholder" or v.startswith("sk-or-v1-"):
-            raise ValueError("OPENAI_API_KEY must be a valid OpenAI API key, not a placeholder")
-        if not v.startswith("sk-"):
-            raise ValueError("OPENAI_API_KEY must start with 'sk-'")
-        return v
+    # LLM provider: Groq for hosted deployment, Ollama for local development
+    llm_provider: str = Field(default="groq", description="groq or ollama")
+    groq_api_key: str = Field(default="", description="Groq API key; required only when LLM_PROVIDER=groq")
+    groq_model: str = Field(default="openai/gpt-oss-20b", description="Groq chat model ID")
+    ollama_base_url: str = Field(default="http://localhost:11434", description="Ollama server URL")
+    ollama_model: str = Field(default="qwen2.5:3b", description="Locally installed Ollama model")
 
-    # Redis (message broker + result backend + semantic cache)
-    redis_url: str = Field(default="redis://localhost:6379/0", description="Redis connection URL")
-    
+    @field_validator("llm_provider")
+    @classmethod
+    def validate_llm_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"groq", "ollama"}:
+            raise ValueError("LLM_PROVIDER must be either 'groq' or 'ollama'")
+        return value
+
+    # Redis (task metadata + semantic cache infrastructure)
+    redis_url: str = Field(default="redis://localhost:6379/0")
+
     @field_validator("redis_url")
     @classmethod
-    def validate_redis_url(cls, v: str) -> str:
-        if not v.startswith("redis://"):
-            raise ValueError("REDIS_URL must start with 'redis://'")
-        return v
+    def validate_redis_url(cls, value: str) -> str:
+        if not value.startswith(("redis://", "rediss://")):
+            raise ValueError("REDIS_URL must start with 'redis://' or 'rediss://'")
+        return value
 
     # Qdrant vector store
-    qdrant_url: str = Field(default="http://localhost:6333", description="Qdrant REST URL")
-    qdrant_api_key: str | None = Field(default=None, description="Qdrant API key; optional for local unauthenticated instances")
-    
+    qdrant_url: str = Field(default="http://localhost:6333")
+    qdrant_api_key: str | None = None
+    qdrant_collection: str = Field(
+        default="enterprise_docs_bge_small_v1",
+        description="Versioned collection for 384-dimensional BGE-small embeddings",
+    )
+
     @field_validator("qdrant_url")
     @classmethod
-    def validate_qdrant_url(cls, v: str) -> str:
-        if not v.startswith(("http://", "https://")):
+    def validate_qdrant_url(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")):
             raise ValueError("QDRANT_URL must be a valid HTTP URL")
-        return v
-
-    qdrant_collection: str = Field(default="enterprise_docs", description="Collection name")
-
-    # Shared object storage (Cloudflare R2 / S3-compatible)
-    object_storage_endpoint_url: str | None = Field(default=None, description="S3-compatible object storage endpoint")
-    object_storage_bucket: str | None = Field(default=None, description="Object storage bucket name")
-    object_storage_access_key_id: str | None = Field(default=None, description="Object storage access key")
-    object_storage_secret_access_key: str | None = Field(default=None, description="Object storage secret key")
-    object_storage_region: str = Field(default="auto", description="S3-compatible storage region")
-
-    @property
-    def object_storage_configured(self) -> bool:
-        return all((self.object_storage_endpoint_url, self.object_storage_bucket,
-                    self.object_storage_access_key_id, self.object_storage_secret_access_key))
+        return value
 
     # RAG tuning
-    similarity_threshold: float = Field(default=0.90, ge=0.0, le=1.0, description="Cache hit threshold")
-    chunk_size: int = Field(default=512, gt=0, le=8192, description="Characters per chunk")
-    chunk_overlap: int = Field(default=64, ge=0, description="Overlap between chunks")
-    top_k_chunks: int = Field(default=4, gt=0, le=100, description="Chunks retrieved per query")
+    similarity_threshold: float = Field(default=0.90, ge=0.0, le=1.0)
+    chunk_size: int = Field(default=512, gt=0, le=8192)
+    chunk_overlap: int = Field(default=64, ge=0)
+    top_k_chunks: int = Field(default=4, gt=0, le=100)
 
     # Cache TTL (seconds)
-    cache_ttl: int = Field(default=3600, gt=0, description="Cache entry TTL in seconds")
-    
+    cache_ttl: int = Field(default=3600, gt=0)
+
     # File upload limits
-    max_file_size_mb: int = Field(default=50, gt=0, description="Max upload file size in MB")
-    
+    max_file_size_mb: int = Field(default=50, gt=0)
+
     # Rate limiting
-    rate_limit_requests: int = Field(default=100, gt=0, description="Requests per minute per user")
-    
+    rate_limit_requests: int = Field(default=100, gt=0)
+
     # API settings
-    api_version: str = Field(default="v1", description="API version prefix")
+    api_version: str = Field(default="v1")
 
 
 @lru_cache(maxsize=1)
@@ -93,5 +84,4 @@ def get_settings() -> Settings:
     return Settings(_env_file=env_file)
 
 
-# Convenience singleton used throughout the app
 settings = get_settings()

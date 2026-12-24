@@ -1,50 +1,32 @@
 # CodeMind AI — Repository Intelligence & Document RAG
 
-CodeMind AI is a Python application with two related capabilities:
+CodeMind AI is a Python application with two capabilities:
 
-1. **Repository intelligence** scans a local source-code folder and creates a summary of its files, detected languages, selected code symbols, and basic dependency relationships.
-2. **Document question answering (RAG)** accepts PDF files, extracts and indexes their text, and answers questions using retrieved document passages.
+1. **Repository intelligence** scans a source-code folder and builds a summary, file inventory, detected symbols, and a lightweight architecture graph.
+2. **Document RAG** indexes PDF text in Qdrant and answers questions using relevant retrieved passages.
 
-The repository-intelligence and PDF-RAG features currently have separate indexing and retrieval paths. The repository scanner does **not** yet embed source code into the RAG vector store, and asking `/v1/query` searches ingested PDF content rather than source-code repositories.
+The hosted application uses **Groq for chat generation** and **local FastEmbed embeddings**. During local development, the chat model can instead run through **Ollama**. OpenAI API credits are not required.
 
 ---
 
-## 1. What the application does
+## 1. AI provider design
 
-### Repository intelligence
+| Task | Hosted on Render | Local development |
+|---|---|---|
+| Answer generation | Groq API | Ollama |
+| Text embeddings | FastEmbed / BGE-small, on CPU | FastEmbed / BGE-small, on CPU |
+| Vector search | Qdrant | Qdrant |
+| Task metadata / cache infrastructure | Redis | Redis |
 
-Give the API a folder that already exists on the machine running the backend. CodeMind AI:
+**Why two model providers?** Render cannot reach an Ollama server running on a personal computer. Therefore the deployed API uses Groq, while a developer can switch to Ollama locally. The provider is selected using `LLM_PROVIDER`.
 
-- Walks through the folder and finds files with supported extensions.
-- Skips common generated/dependency directories such as `.git`, `.venv`, `__pycache__`, and `node_modules`.
-- Records each file's relative path, language, size, and SHA-256 content hash.
-- Uses Python's built-in AST parser to extract Python class and function names.
-- Uses regular expressions for basic C/C++ symbol, include, and inheritance extraction. It can try Clang's AST dump as a fallback when the regex scan finds no symbols and Clang is installed.
-- Builds a lightweight graph containing file nodes and detected import/include/inheritance edges.
-- Returns a repository summary and graph through the API.
+**Embeddings are separate from chat generation.** Groq is used only to generate answers. FastEmbed creates 384-dimensional semantic vectors locally, so document ingestion and retrieval do not call a paid embeddings API. The model is downloaded the first time it is needed and then reused from the local model cache.
 
-**Language support is not equally deep.** Python has AST-based symbol extraction. C/C++ has heuristic regex parsing and an optional Clang fallback. JavaScript, TypeScript, Java, Go, Rust, Markdown, and configuration formats are recognised by extension, but do not currently have language-specific symbol extraction.
-
-### PDF document RAG
-
-The document workflow:
-
-- Accepts PDF uploads through the FastAPI API.
-- Validates the file extension, size, and PDF signature.
-- Queues processing as a Celery background task.
-- Extracts text with PyMuPDF; optionally attempts OCR on pages without extractable text when Tesseract and its Python dependencies are installed.
-- Splits extracted text into overlapping chunks.
-- Creates embeddings and stores the chunks in Qdrant.
-- Retrieves relevant chunks for a question and sends that context to GPT-4o-mini through LangChain.
-- Checks a semantic answer cache before running the full retrieval-and-generation path.
-
-The default embedding model is OpenAI `text-embedding-3-small`. A deterministic local fallback exists for development, but it is **not a semantic embedding model** and should not be used to evaluate retrieval quality.
+The default Groq model is `openai/gpt-oss-20b`. Groq availability and rate limits depend on the account's current developer-tier limits. The application does not configure a payment method or enable paid billing.
 
 ---
 
 ## 2. Architecture
-
-### High-level view
 
 ```text
                          CODEMIND AI
@@ -53,25 +35,21 @@ The default embedding model is OpenAI `text-embedding-3-small`. A deterministic 
                  |                         |
           REPOSITORY INTELLIGENCE       PDF DOCUMENT RAG
                  |                         |
-       Local folder on API host          PDF upload
+       Local source-code folder           PDF upload
                  |                         |
-       FastAPI repository endpoint       FastAPI /v1/ingest
+       FastAPI repository API            FastAPI /v1/ingest
                  |                         |
-       Repository indexer               Celery task queue
+       Repository indexer                PDF text extraction
                  |                         |
-       +---------+----------+          Redis broker
-       |         |          |               |
-     Files    Symbols    Relationships   Celery worker
-       |         |          |               |
-       +---------+----------+         PyMuPDF / optional OCR
+       Files, symbols, graph              Text chunking
                  |                         |
-       Summary + architecture graph   Text chunking
+       Summary + graph                    FastEmbed (BGE-small)
                  |                         |
-       In-memory repository store     Embedding generation
+       In-memory repository store         384-d vectors
                  |                         |
-       Repository API endpoints       Qdrant vector collection
+       Repository API endpoints           Qdrant
                                            |
-User question ----------------------> /v1/query
+User question --------------------------> /v1/query
                                            |
                                   Semantic cache lookup
                                      /           \
@@ -79,58 +57,57 @@ User question ----------------------> /v1/query
                                    |                |
                               Cached answer    Qdrant retrieval
                                                     |
-                                               Prompt + context
+                                             Context + question
                                                     |
-                                               GPT-4o-mini
+                                       +------------+------------+
+                                       |                         |
+                                  Groq API                  Local Ollama
+                                  (Render)              (local development)
+                                       |                         |
+                                       +------------+------------+
                                                     |
-                                                Answer
+                                                  Answer
 ```
 
 ### Main components
 
 | Component | Responsibility |
 |---|---|
-| FastAPI — `backend/main.py` | HTTP API, request validation, API-key authentication, rate limits, health checks, and endpoint orchestration |
-| Repository indexer | Scans local files, extracts supported symbols, creates summaries and a lightweight graph |
-| Repository service | Calls the indexer and keeps indexed repository objects in process memory |
-| Celery — `backend/celery_app.py` | Runs slow PDF ingestion work outside the API request |
-| Redis | Celery message broker and task-result backend |
-| Ingestion task | Extracts PDF text, chunks it, creates embeddings, and writes chunks to Qdrant |
+| FastAPI — `backend/main.py` | API routes, authentication, rate limits, health checks |
+| Repository indexer | Scans source files and builds a lightweight architecture graph |
+| PDF ingestion service | Extracts PDF text, chunks it, and stores vectors |
+| FastEmbed | Creates local BGE-small semantic embeddings |
 | Qdrant | Stores document vectors and semantic-cache entries |
-| LangChain RAG chain | Retrieves document chunks, formats context, and calls the language model |
-| Streamlit — `frontend/app.py` | PDF upload, ingestion progress, document chat, and cache controls |
-| Pydantic Settings | Reads configuration and secrets from environment variables |
-| GitHub Actions | Runs linting, tests, security scanning, and Docker image builds |
-
-### Repository indexing workflow
-
-1. A client sends a local folder path to `POST /v1/repositories/ingest`.
-2. FastAPI checks the request and calls the repository service.
-3. The indexer walks the folder and analyses supported files.
-4. It builds a summary and a graph.
-5. The service stores the resulting object in an in-memory Python dictionary.
-6. The API returns a repository ID, summary, file count, and graph.
-7. The client can request repository details or its architecture graph using that ID.
-
-**Important:** the folder path is resolved on the backend machine, not on the computer making the HTTP request. The API does not currently clone a Git URL. Although the request accepts `source_type: "git"`, the supplied `path` must still be an existing local directory. Check out a Git repository locally first, then submit that directory as a folder.
-
-Repository indexes are currently held in process memory. They are lost when the backend restarts and are not shared between multiple backend workers.
+| LangChain | Connects retrieval, prompts, and the selected chat model |
+| Groq | Hosted LLM inference |
+| Ollama | Optional local LLM inference |
+| Redis | Stores PDF task status and supports cache/task infrastructure |
+| Streamlit — `frontend/app.py` | PDF upload, ingestion progress, document chat |
+| GitHub Actions | Runs lint, tests, security checks, and image builds |
 
 ### PDF RAG workflow
 
-1. The client uploads a PDF to `POST /v1/ingest`.
-2. FastAPI validates the upload, writes it to a temporary file, and queues a Celery task.
-3. Redis delivers the task to the worker.
-4. The worker extracts text, optionally uses OCR, and splits the text into chunks.
-5. The embedding provider converts chunks into vectors.
-6. Qdrant stores the vectors and their metadata.
-7. The client can poll `GET /v1/task/{task_id}` to see task progress.
-8. A question sent to `POST /v1/query` first checks the semantic cache.
-9. On a cache miss, the retriever searches Qdrant for the most relevant chunks.
-10. LangChain passes the retrieved context and question to GPT-4o-mini.
-11. The generated answer is returned and stored in the semantic cache.
+1. Upload a PDF using `POST /v1/ingest`.
+2. FastAPI validates the file and schedules in-process background processing.
+3. PyMuPDF extracts text and the splitter creates overlapping chunks.
+4. FastEmbed converts each chunk into a 384-dimensional vector locally.
+5. Qdrant stores the vectors and document metadata.
+6. Ask a question using `POST /v1/query`.
+7. The semantic cache checks for a similar previous question.
+8. On a cache miss, Qdrant retrieves relevant chunks.
+9. LangChain sends the context and question to Groq (hosted) or Ollama (local).
+10. The answer is returned and cached.
 
-The cache threshold, chunk size, overlap, and retrieval count are configurable. The cache's configured TTL is not currently enforced by the cache implementation, so do not assume cached entries automatically expire after that interval.
+The current Render free-tier ingestion path uses FastAPI background tasks rather than a separate paid worker. A free web service may sleep or restart, so this is intended for small demonstrations, not durable long-running production jobs.
+
+### Repository intelligence workflow
+
+1. Submit a local folder path to `POST /v1/repositories/ingest`.
+2. The backend scans supported files and extracts available metadata and symbols.
+3. It creates a summary and lightweight graph.
+4. Repository details and the graph can be read through the repository endpoints.
+
+Repository indexes are currently stored in process memory and disappear when the API restarts. The repository scanner and PDF RAG are separate workflows; repository source code is not yet embedded into the PDF vector collection.
 
 ---
 
@@ -139,139 +116,125 @@ The cache threshold, chunk size, overlap, and retrieval count are configurable. 
 ```text
 Enterprise_Rag/
 ├── backend/
-│   ├── main.py                       # FastAPI application and API routes
-│   ├── config.py                     # Environment-based application settings
-│   ├── celery_app.py                 # Celery and Redis configuration
+│   ├── main.py
+│   ├── config.py
 │   ├── code_intelligence/
-│   │   └── repository_indexer.py     # File scanner, code analysis, graph builder
-│   ├── services/
-│   │   └── repository_service.py     # Repository indexing service and in-memory store
-│   ├── tasks/
-│   │   └── ingest.py                 # Asynchronous PDF ingestion task
-│   └── rag/
-│       ├── vectorstore.py            # Qdrant client and embedding provider
-│       ├── chain.py                  # Retrieval + LLM answer generation
-│       └── cache.py                  # Semantic answer cache
+│   │   └── repository_indexer.py
+│   ├── rag/
+│   │   ├── chain.py
+│   │   ├── vectorstore.py
+│   │   └── cache.py
+│   └── services/
+│       ├── local_ingestion.py
+│       └── repository_service.py
 ├── frontend/
-│   └── app.py                        # Streamlit user interface
+│   └── app.py
 ├── tests/
-│   ├── test_main.py                  # API tests
-│   ├── test_config.py                # Configuration tests
-│   ├── test_cache.py                 # Semantic cache tests
-│   ├── test_ingest.py                # PDF ingestion tests
-│   └── test_codemind.py              # Repository intelligence tests
-├── .github/workflows/
-│   └── ci.yml                        # Lint, test, security, and image-build workflow
-├── .env.example                      # Example environment configuration
-├── docker-compose.yml                # Local Redis, Qdrant, API, worker, and UI services
-├── Dockerfile.backend                # API container
-├── Dockerfile.celery                 # Celery worker container
-├── Dockerfile.frontend               # Streamlit container
-├── Procfile                          # Process commands for compatible hosts
-├── render.yaml                       # Render service definitions
-├── pytest.ini                        # Pytest configuration
-├── ruff.toml                         # Focused Ruff lint rules
-└── requirements.txt                  # Python dependencies
+├── .github/workflows/ci.yml
+├── .env.example
+├── docker-compose.yml
+├── render.yaml
+└── requirements.txt
 ```
 
 ---
 
 ## 4. Requirements
 
-For the recommended Docker setup:
-
-- Git
-- Docker Desktop (or Docker Engine with the Compose plugin)
-- An OpenAI API key for real embeddings and LLM-generated document answers
-
-For running Python services directly:
-
 - Python 3.11
-- Redis
-- Qdrant
-- An OpenAI API key for the live PDF RAG workflow
+- Docker Desktop / Docker Engine with Compose (recommended)
+- Qdrant and Redis (Docker Compose starts both)
+- A Groq API key for hosted Groq inference, or Ollama for local inference
 
-Tesseract OCR is optional. Install the Tesseract system application as well as the Python packages if you need OCR for scanned PDFs.
+No OpenAI API key or paid embedding API is required.
 
 ---
 
 ## 5. Configure the project
 
-Clone the repository and enter its directory:
+Clone the repository:
 
 ```bash
 git clone https://github.com/Shridipa/Enterprise_Rag.git
 cd Enterprise_Rag
 ```
 
-Create your local environment file:
-
-**macOS / Linux / Git Bash**
-
-```bash
-cp .env.example .env
-```
+Create the environment file:
 
 **Windows PowerShell**
-
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Open `.env` and set your own values:
+**macOS / Linux / Git Bash**
+```bash
+cp .env.example .env
+```
+
+For local development with Groq, set:
 
 ```dotenv
-OPENAI_API_KEY=your-real-openai-api-key
-API_KEY=replace-this-with-a-long-random-secret
+LLM_PROVIDER=groq
+GROQ_API_KEY=your-groq-api-key
+GROQ_MODEL=openai/gpt-oss-20b
+```
+
+For local development with Ollama, set:
+
+```dotenv
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=qwen2.5:3b
+```
+
+Pull the Ollama model once:
+
+```bash
+ollama pull qwen2.5:3b
+```
+
+Keep the following infrastructure settings in `.env`:
+
+```dotenv
+API_KEY=replace-with-a-long-random-secret
 REDIS_URL=redis://localhost:6379/0
 QDRANT_URL=http://localhost:6333
-QDRANT_COLLECTION=enterprise_docs
+QDRANT_COLLECTION=enterprise_docs_bge_small_v1
 SIMILARITY_THRESHOLD=0.90
 CHUNK_SIZE=512
 CHUNK_OVERLAP=64
 TOP_K_CHUNKS=4
-CACHE_TTL=3600
 MAX_FILE_SIZE_MB=50
 RATE_LIMIT_REQUESTS=100
 ```
 
-Never commit `.env` or real API keys. The `.env.example` file is a template; replace its example values locally.
+Never commit `.env` or real API keys.
 
 ---
 
-## 6. Run with Docker Compose (recommended)
+## 6. Run with Docker Compose
 
-From the repository root, run:
+Start the local stack:
 
 ```bash
 docker compose up --build
 ```
 
-This starts:
-
-| Service | Local address / port |
+| Service | Address |
 |---|---|
-| Streamlit frontend | http://localhost:8502 |
-| FastAPI backend | http://localhost:8001 |
-| FastAPI Swagger docs | http://localhost:8001/docs |
+| Streamlit UI | http://localhost:8502 |
+| FastAPI | http://localhost:8001 |
+| Swagger docs | http://localhost:8001/docs |
+| Qdrant dashboard | http://localhost:6333/dashboard |
 | Redis | localhost:6380 |
-| Qdrant dashboard/API | http://localhost:6333/dashboard |
 
-The Compose file maps host port `6380` to Redis container port `6379`, and host port `8001` to the API's container port `8000`.
-
-Check API health:
-
-```bash
-curl http://localhost:8001/v1/health
-```
-
-Stop the services:
+Stop the stack:
 
 ```bash
 docker compose down
 ```
 
-Stop services and delete their persisted Docker volumes (this deletes local Redis and Qdrant data):
+To stop and delete local Redis and Qdrant volumes as well (this deletes local data):
 
 ```bash
 docker compose down -v
@@ -279,20 +242,17 @@ docker compose down -v
 
 ---
 
-## 7. Run locally without Docker containers for the application
+## 7. Run locally with Python
 
-You can run the API and Streamlit directly with Python while using Docker only for Redis and Qdrant.
-
-Start infrastructure:
+Start only the infrastructure containers:
 
 ```bash
 docker compose up -d redis qdrant
 ```
 
-Create a virtual environment and install dependencies:
+Create and activate a Python 3.11 virtual environment, then install dependencies:
 
 **Windows PowerShell**
-
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -301,7 +261,6 @@ pip install -r requirements.txt
 ```
 
 **macOS / Linux**
-
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -309,190 +268,121 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Open three terminals from the repository root (activate the virtual environment in each).
-
-**Terminal 1 — API**
+Run the API:
 
 ```bash
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-**Terminal 2 — Celery worker**
+Run the Streamlit UI in another terminal:
 
-```bash
-celery -A backend.celery_app.celery_app worker --loglevel=info --queues=ingestion
-```
-
-**Terminal 3 — Streamlit frontend**
-
-The frontend defaults to the Docker Compose API port `8001`. When running the API locally on port `8000`, set `API_BASE` before starting Streamlit.
-
-Windows PowerShell:
-
+**Windows PowerShell**
 ```powershell
 $env:API_BASE = "http://localhost:8000"
 streamlit run frontend/app.py --server.port 8501
 ```
 
-macOS / Linux:
-
+**macOS / Linux**
 ```bash
 API_BASE=http://localhost:8000 streamlit run frontend/app.py --server.port 8501
 ```
 
-Open http://localhost:8501 for the UI and http://localhost:8000/docs for the API documentation.
-
-For Windows, Celery's default prefork pool may not work in every environment. If the worker fails to start, try:
-
-```powershell
-celery -A backend.celery_app.celery_app worker --loglevel=info --queues=ingestion --pool=solo
-```
+When using Ollama, make sure the Ollama application is running and the model configured in `OLLAMA_MODEL` has been pulled.
 
 ---
 
-## 8. Using the API
+## 8. API examples
 
-All application endpoints use the `/v1` prefix. Protected endpoints require the `X-API-Key` header with the value configured in `API_KEY`.
+Protected endpoints require the `X-API-Key` header using the value in `API_KEY`.
 
-### Health check
+Health check:
 
 ```bash
 curl http://localhost:8000/v1/health
 ```
 
-### Index a local source-code folder
-
-The path must exist on the machine running FastAPI.
-
-```bash
-curl -X POST http://localhost:8000/v1/repositories/ingest \
-  -H "X-API-Key: replace-this-with-a-long-random-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"source_type":"folder","path":"/absolute/path/to/your/repository","name":"sample-project"}'
-```
-
-On Windows, use a path visible to the backend process, for example `C:\\Users\\you\\source\\sample-project`. When using Docker, the repository directory must also be mounted into the backend container; a host path alone is not automatically visible inside the container.
-
-The response contains a `repo_id`, summary, file count, and graph.
-
-### Get repository details
-
-```bash
-curl http://localhost:8000/v1/repositories/REPO_ID \
-  -H "X-API-Key: replace-this-with-a-long-random-secret"
-```
-
-### Explore the architecture graph
-
-```bash
-curl http://localhost:8000/v1/architecture/explore/REPO_ID \
-  -H "X-API-Key: replace-this-with-a-long-random-secret"
-```
-
-### Upload a PDF
+Upload a PDF:
 
 ```bash
 curl -X POST http://localhost:8000/v1/ingest \
-  -H "X-API-Key: replace-this-with-a-long-random-secret" \
+  -H "X-API-Key: your-api-key" \
   -F "file=@./document.pdf"
 ```
 
-The response includes a Celery `task_id`. Poll its progress:
+Check ingestion progress:
 
 ```bash
 curl http://localhost:8000/v1/task/TASK_ID \
-  -H "X-API-Key: replace-this-with-a-long-random-secret"
+  -H "X-API-Key: your-api-key"
 ```
 
-### Ask a question about ingested PDFs
+Ask a question:
 
 ```bash
 curl -X POST http://localhost:8000/v1/query \
-  -H "X-API-Key: replace-this-with-a-long-random-secret" \
+  -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
-  -d '{"question":"What are the main points in the document?"}'
+  -d '{"question":"What are the main points in this document?"}'
 ```
 
-The API returns the answer, whether it came from the semantic cache or the LLM, and latency metadata.
+Other endpoints include repository ingestion, repository details, architecture graph exploration, and semantic cache management. See Swagger at `/docs` for the complete API schema.
 
 ---
 
-## 9. Tests and code quality
+## 9. Render deployment
 
-Install the project dependencies, then run:
+The API is designed to run on a Render free web service with:
+
+- `LLM_PROVIDER=groq`
+- `GROQ_MODEL=openai/gpt-oss-20b`
+- `GROQ_API_KEY` stored as a secret environment variable
+- Existing Redis and Qdrant connection variables
+- `QDRANT_COLLECTION=enterprise_docs_bge_small_v1`
+
+The first embedding request downloads the BGE-small model to the service. Render's filesystem is ephemeral, so a restart may require downloading the model again.
+
+Groq's developer tier has account-specific rate limits. Check the current Groq console for the active model and limits. Do not add a payment method or enable paid billing if you intend to stay within free usage.
+
+---
+
+## 10. Tests and code quality
+
+Run the test suite:
 
 ```bash
 pytest
 ```
 
-Run the test suite with coverage:
-
-```bash
-pytest tests/ -v --cov=backend --cov-report=term --cov-report=xml
-```
-
-Run Ruff lint checks (same scope as CI):
+Run Ruff:
 
 ```bash
 ruff check backend/ tests/
 ```
 
-Build the Docker images locally:
-
-```bash
-docker build -f Dockerfile.backend -t codemind-api .
-docker build -f Dockerfile.celery -t codemind-worker .
-docker build -f Dockerfile.frontend -t codemind-frontend .
-```
+GitHub Actions runs the repository's configured lint, tests, security checks, and Docker builds on pushes and pull requests.
 
 ---
 
-## 10. CI/CD workflow
+## 11. Important migration note
 
-GitHub Actions is configured in `.github/workflows/ci.yml`. It runs for pushes to `main` and `develop`, and for pull requests targeting `main`.
+The previous OpenAI embedding model created 1536-dimensional vectors. BGE-small creates 384-dimensional vectors, and vectors from different embedding models cannot be mixed in the same Qdrant collection.
 
-The workflow has four jobs:
+This implementation therefore uses new versioned collection names:
 
-1. **Test:** installs Python dependencies, runs Ruff, executes pytest with coverage, and uploads the coverage report.
-2. **Security:** runs Safety against the dependency list and uploads a JSON report. The current workflow treats the Safety command as non-blocking, so a successful job does not mean that no vulnerabilities were found.
-3. **Build:** builds the backend, Celery worker, and Streamlit Docker images.
-4. **Deploy placeholder:** currently prints a reminder to add deployment logic. It does not deploy the application to a hosting provider.
+- Documents: `enterprise_docs_bge_small_v1`
+- Semantic cache: `semantic_cache_bge_small_v1`
 
-A green workflow confirms that the configured checks completed. It does not by itself confirm that external services, secrets, or a production deployment are configured correctly.
+The old collections are not deleted. Existing PDFs must be uploaded again to populate the new document collection. This avoids destructive migration and prevents dimension-mismatch errors.
 
 ---
 
-## 11. Current scope and known limitations
+## 12. Current limitations
 
-These are important when evaluating or extending the project:
-
-- Repository analysis is static and lightweight; it is not a trained machine-learning code-understanding model.
-- Python symbol extraction uses the built-in AST module. C/C++ extraction is heuristic and can miss complex syntax. Other recognised languages currently have no dedicated symbol parser.
-- The repository service accepts local directories. It does not clone remote Git URLs.
-- Repository index results are held in memory and disappear when the API process restarts.
-- Repository source files are not currently embedded or indexed in Qdrant. The RAG query endpoint is for ingested PDF documents.
-- The local fallback embedding implementation is deterministic but not semantically meaningful.
-- OCR requires the Tesseract executable to be installed on the host/container in addition to the Python OCR packages.
-- The semantic cache stores a creation timestamp, but configured TTL expiry is not currently enforced.
-- The API's CORS allowlist currently targets local development origins. Update it deliberately before serving a browser frontend from another domain.
-
----
-
-## 12. Useful next improvements
-
-A practical development roadmap:
-
-1. Add secure remote Git repository cloning with URL validation and temporary-directory cleanup.
-2. Persist repository indexes in a database rather than a process-local dictionary.
-3. Add proper parsers for JavaScript, TypeScript, Java, Go, and Rust (for example, Tree-sitter).
-4. Resolve import edges to actual repository files and improve graph accuracy.
-5. Chunk and embed source code, then add code-aware retrieval and repository-grounded answers.
-6. Add tests for large repositories, malformed source files, path traversal, and unsupported inputs.
-7. Enforce cache expiry and return source-document references reliably.
-8. Add a real deployment job only after selecting and configuring the hosting target and secrets.
-
----
-
-## License
-
-No license is currently specified. Add a `LICENSE` file before presenting the repository as open source for reuse.
+- Groq is a hosted service and requires an available API key and remaining account quota.
+- Ollama is intended for local development; a Render service cannot access Ollama on your personal computer.
+- FastEmbed runs locally, but its first model download needs network access and disk space.
+- The Render free service may sleep or restart; in-process PDF tasks are not durable.
+- Scanned PDFs without extractable text are not OCR-processed by the current free-tier ingestion path.
+- Repository indexing is lightweight static analysis, not a trained code-understanding model.
+- Repository index results are stored in memory and disappear when the API restarts.
+- The repository scanner does not yet feed source code into the PDF RAG vector collection.
