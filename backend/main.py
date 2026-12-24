@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -36,6 +35,7 @@ from .rag.cache import semantic_cache
 from .rag.chain import build_rag_chain
 from .rag.vectorstore import collection_info
 from .services.repository_service import get_repository, ingest_repository
+from .services.object_storage import upload_pdf, delete_pdf
 
 # Configure structured logging
 logging.basicConfig(
@@ -164,25 +164,35 @@ async def ingest(
     doc_id = str(uuid.uuid4())
     file_hash = hashlib.sha256(content).hexdigest()
 
-    # Write to a temp file that the Celery worker can access
-    tmp_dir = tempfile.gettempdir()
-    file_path = os.path.join(tmp_dir, f"{doc_id}_{file.filename}")
+    if not settings.object_storage_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="PDF ingestion storage is not configured. Set the OBJECT_STORAGE_* environment variables.",
+        )
 
-    with open(file_path, "wb") as f:
-        f.write(content)
+    safe_filename = os.path.basename(file.filename).replace("/", "_").replace("\\", "_")
+    object_key = f"documents/{doc_id}/{safe_filename}"
+    try:
+        upload_pdf(content, object_key)
+        # Queue only the object key: the worker downloads the PDF to its own filesystem.
+        task = celery_app.send_task(
+            "tasks.ingest.ingest_document",
+            args=[object_key, doc_id, file_hash, safe_filename],
+        )
+    except Exception as exc:
+        try:
+            delete_pdf(object_key)
+        except Exception:
+            logger.exception("Could not clean up uploaded object %s", object_key)
+        logger.exception("Could not queue ingestion task for %s", doc_id)
+        raise HTTPException(status_code=503, detail="Could not store or queue the PDF. Please retry.") from exc
 
-    # Dispatch to Celery — non-blocking, returns immediately
-    task = celery_app.send_task(
-        "tasks.ingest.ingest_document",
-        args=[file_path, doc_id, file_hash],
-    )
-
-    logger.info("Ingestion task queued: doc_id=%s task_id=%s", doc_id, task.id)
+    logger.info("Ingestion task queued: doc_id=%s task_id=%s object_key=%s", doc_id, task.id, object_key)
 
     return {
         "task_id": task.id,
         "doc_id": doc_id,
-        "filename": file.filename,
+        "filename": safe_filename,
         "status": "queued",
     }
 
