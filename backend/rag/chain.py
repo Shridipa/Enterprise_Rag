@@ -1,26 +1,19 @@
 """
-rag/chain.py — LangChain RetrievalQA chain.
-
-Builds a chain that:
-  1. Takes a natural language question
-  2. Retrieves the top-K most semantically relevant chunks from Qdrant
-  3. Passes them as context to GPT-4o-mini with a strict grounding prompt
-  4. Returns the answer + the source document metadata
+RAG chain: retrieve relevant Qdrant chunks and answer using the configured LLM.
+Groq is used for the hosted Render deployment; Ollama is available locally.
 """
 from functools import lru_cache
 
-# LangChain 0.1.x+ uses different import paths
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
-
-from langchain_openai import ChatOpenAI
+from langchain_groq import ChatGroq
+from langchain_ollama import ChatOllama
 
 from ..config import settings
 from .vectorstore import get_vectorstore
 
-# ── System prompt ─────────────────────────────────────────────────────────────
 _TEMPLATE = """You are an enterprise document intelligence assistant.
-Your only source of knowledge is the context below — do NOT use any prior knowledge.
+Use only the supplied context. Do not rely on outside knowledge.
 If the answer is not present in the context, respond with exactly:
 "I don't have enough information in the provided documents to answer that question."
 
@@ -34,32 +27,43 @@ Answer (be concise and cite the document where possible):"""
 PROMPT = ChatPromptTemplate.from_template(_TEMPLATE)
 
 
-@lru_cache(maxsize=1)
-def build_rag_chain():
-    """
-    Build and cache the RAG chain.
-    Cached so we don't rebuild the LLM + retriever on every request.
-    """
-    llm = ChatOpenAI(
-        model="gpt-4o-mini",
-        temperature=0,          # deterministic — no hallucination drift
-        openai_api_key=settings.openai_api_key,
-        request_timeout=60,     # timeout in seconds
-        max_retries=3,          # retry on transient failures
+def _build_chat_model():
+    if settings.llm_provider == "groq":
+        if not settings.groq_api_key:
+            raise RuntimeError(
+                "GROQ_API_KEY is not configured. Add it to the backend environment "
+                "or set LLM_PROVIDER=ollama for local development."
+            )
+        return ChatGroq(
+            model=settings.groq_model,
+            temperature=0,
+            groq_api_key=settings.groq_api_key,
+            timeout=60,
+            max_retries=2,
+        )
+
+    return ChatOllama(
+        model=settings.ollama_model,
+        base_url=settings.ollama_base_url,
+        temperature=0,
+        timeout=120,
     )
 
+
+@lru_cache(maxsize=1)
+def build_rag_chain():
+    """Build and cache the RAG chain and its configured chat model."""
+    llm = _build_chat_model()
     retriever = get_vectorstore().as_retriever(
         search_type="similarity",
         search_kwargs={"k": settings.top_k_chunks},
     )
 
-    # New LangChain version
     def format_docs(docs):
         return "\n\n".join(doc.page_content for doc in docs)
-    
-    rag_chain = (
+
+    return (
         {"context": retriever | format_docs, "question": RunnablePassthrough()}
         | PROMPT
         | llm
     )
-    return rag_chain
