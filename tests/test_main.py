@@ -102,11 +102,14 @@ class TestIngestEndpoint:
         )
         assert response.status_code == 400
 
-    def test_ingest_valid_pdf(self, client, mock_api_key):
-        """Test that valid PDF is accepted."""
-        with patch("backend.main.celery_app.send_task") as mock_task:
+    def test_ingest_valid_pdf(self, client, mock_api_key, monkeypatch):
+        """Test that valid PDF is stored and queued without requiring real R2 credentials."""
+        monkeypatch.setattr("backend.main.settings.object_storage_configured", True)
+        with patch("backend.main.upload_pdf") as mock_upload, \
+             patch("backend.main.delete_pdf") as mock_delete, \
+             patch("backend.main.celery_app.send_task") as mock_task:
             mock_task.return_value = MagicMock(id="test-task-id")
-            
+
             response = client.post(
                 "/v1/ingest",
                 files={"file": ("test.pdf", b"%PDF-1.4 test content", "application/pdf")},
@@ -114,8 +117,11 @@ class TestIngestEndpoint:
             )
             assert response.status_code == 200
             data = response.json()
-            assert "task_id" in data
+            assert data["task_id"] == "test-task-id"
             assert data["status"] == "queued"
+            mock_upload.assert_called_once()
+            assert mock_task.call_args.kwargs["args"][0].startswith("documents/")
+            mock_delete.assert_not_called()
 
 
 class TestCacheEndpoint:
